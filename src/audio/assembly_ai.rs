@@ -9,67 +9,76 @@ use tokio_tungstenite::{
 };
 
 pub type AssemblySocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+pub type AssemblyError = Box<dyn std::error::Error + Send + Sync>;
 
-pub async fn connect(
-    api_key: &str,
-) -> Result<AssemblySocket, Box<dyn std::error::Error + Send + Sync>> {
+pub async fn connect_stt(api_key: &str) -> Result<AssemblySocket, AssemblyError> {
     let url = "wss://streaming.assemblyai.com/v3/ws\
-            ?speech_model=universal-3-6-pro\
-            &sample_rate=8000\
-            &encoding=pcm_mulaw";
+        ?speech_model=assemblyai-stt-3-7-realtime-agent&sample_rate=8000&encoding=pcm_mulaw";
+    let (socket, _) = connect(url, api_key).await?;
+    Ok(socket)
+}
 
+pub async fn connect_tts(api_key: &str) -> Result<AssemblySocket, AssemblyError> {
+    let url = "wss://tts.us.assemblyai.com/v1/ws\
+        ?voice_id=aai-kyla&language=english&sample_rate=8000&encoding=pcm_mulaw&word_boundaries=false";
+    let (socket, begin) = connect(url, api_key).await?;
+    let config = &begin["configuration"];
+    if config["sample_rate"].as_u64() != Some(8000)
+        || config["encoding"].as_str() != Some("pcm_mulaw")
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Unexpected AssemblyAI TTS audio format",
+        )
+        .into());
+    }
+    Ok(socket)
+}
+
+async fn connect(url: &str, api_key: &str) -> Result<(AssemblySocket, Value), AssemblyError> {
     let mut request = url.into_client_request()?;
 
     request
         .headers_mut()
         .insert("Authorization", api_key.parse()?);
 
-    let (mut socket, _response) =
-        timeout(Duration::from_secs(10), connect_async(request)).await??;
-
     timeout(Duration::from_secs(10), async {
-        loop {
-            let message = socket.next().await.ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "AssemblyAI disconnected before Begin",
-                )
-            })??;
-
-            match message {
-                Message::Text(text) => {
-                    let event: Value = serde_json::from_str(&text)?;
-                    if event["type"].as_str() != Some("Begin") {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "Expected AssemblyAI Begin message",
-                        )
-                        .into());
-                    }
-
-                    return Ok::<(), Box<dyn std::error::Error + Send + Sync>>(());
-                }
-                Message::Close(_) => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::ConnectionAborted,
-                        "AssemblyAI closed before Begin",
-                    )
-                    .into());
-                }
-                _ => {}
-            }
+        let (mut socket, _) = connect_async(request).await?;
+        let begin = receive_event(&mut socket).await?;
+        if begin["type"].as_str() != Some("Begin") {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Expected AssemblyAI Begin message",
+            )
+            .into());
         }
+        Ok((socket, begin))
     })
-    .await??;
+    .await?
+}
 
-    Ok(socket)
+pub fn final_transcript(event: &Value) -> Option<&str> {
+    if event["type"].as_str() != Some("Turn") || event["end_of_turn"].as_bool() != Some(true) {
+        return None;
+    }
+    let transcript = event["transcript"].as_str()?.trim();
+    (!transcript.is_empty()).then_some(transcript)
+}
+
+pub async fn send_event(socket: &mut AssemblySocket, event: Value) -> Result<(), AssemblyError> {
+    timeout(
+        Duration::from_secs(5),
+        socket.send(Message::Text(event.to_string().into())),
+    )
+    .await??;
+    Ok(())
 }
 
 pub async fn send_audio(
     socket: &mut AssemblySocket,
     buffer: &mut Vec<u8>,
     audio_bytes: &[u8],
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+) -> Result<(), AssemblyError> {
     // 100 ms of 8 kHz mono mu-law audio, at one byte per sample.
     const CHUNK_BYTES: usize = 800;
 
@@ -87,9 +96,7 @@ pub async fn send_audio(
     Ok(())
 }
 
-pub async fn receive_event(
-    socket: &mut AssemblySocket,
-) -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {
+pub async fn receive_event(socket: &mut AssemblySocket) -> Result<Value, AssemblyError> {
     loop {
         let message = socket.next().await.ok_or_else(|| {
             io::Error::new(io::ErrorKind::UnexpectedEof, "AssemblyAI disconnected")
@@ -98,11 +105,12 @@ pub async fn receive_event(
         match message {
             Message::Text(text) => {
                 let event: Value = serde_json::from_str(&text)?;
-                if event["type"].as_str() == Some("Turn") {
-                    println!(
-                        "AssemblyAI turn {} (final={}): {}",
-                        event["turn_order"], event["end_of_turn"], event["transcript"]
-                    );
+                if event["type"].as_str() == Some("Error") {
+                    return Err(io::Error::other(format!(
+                        "AssemblyAI error code {}",
+                        event["error_code"]
+                    ))
+                    .into());
                 }
                 return Ok(event);
             }
@@ -118,10 +126,10 @@ pub async fn receive_event(
     }
 }
 
-pub async fn finish(
+pub async fn finish_stt(
     socket: &mut AssemblySocket,
     buffer: &mut Vec<u8>,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+) -> Result<(), AssemblyError> {
     timeout(Duration::from_secs(10), async {
         if !buffer.is_empty() {
             // Pad a short tail to 50 ms with mu-law silence (0xff).
@@ -130,14 +138,17 @@ pub async fn finish(
             socket.send(Message::Binary(tail.into())).await?;
         }
 
-        socket
-            .send(Message::Text(r#"{"type":"Terminate"}"#.into()))
-            .await?;
+        terminate(socket).await
+    })
+    .await?
+}
 
+pub async fn terminate(socket: &mut AssemblySocket) -> Result<(), AssemblyError> {
+    timeout(Duration::from_secs(5), async {
+        send_event(socket, serde_json::json!({"type": "Terminate"})).await?;
         while receive_event(socket).await?["type"].as_str() != Some("Termination") {}
-
         let _ = socket.close(None).await;
-        Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
+        Ok(())
     })
     .await?
 }
@@ -223,7 +234,7 @@ mod tests {
         });
 
         let mut buffer = vec![0x12; 160];
-        finish(&mut client, &mut buffer).await.unwrap();
+        finish_stt(&mut client, &mut buffer).await.unwrap();
         assert!(buffer.is_empty());
         server_task.await.unwrap();
     }

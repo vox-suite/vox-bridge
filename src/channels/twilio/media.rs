@@ -1,14 +1,17 @@
+use std::{future::pending, time::Duration};
+
 use actix_web::{Error, HttpRequest, HttpResponse, rt, web};
-use actix_ws::AggregatedMessage;
+use actix_ws::{AggregatedMessage, Session};
 use futures_util::StreamExt as _;
-use serde_json::Value;
+use serde_json::{Value, json};
+use tokio::time::{Instant, MissedTickBehavior, interval_at, timeout};
 use vox_db::{
     models::voice_sessions::VoiceSessionStatus, queries::voice_sessions::update_session_status,
 };
 
 use crate::{
-    audio::assembly_ai,
-    channels::twilio::{events_handlers, signature::validate_twilio_signature},
+    audio::assembly_ai::{self, AssemblyError},
+    channels::twilio::{events_handlers, playback::Playback, signature::validate_twilio_signature},
     state::AppState,
 };
 
@@ -42,9 +45,15 @@ pub async fn twilio_media_websocket(
 
     rt::spawn(async move {
         let mut active_stream: Option<(uuid::Uuid, String)> = None;
-        let mut assembly_socket = None;
+        let mut stt = None;
+        let mut tts = None;
+        let mut playback = Playback::default();
         let mut audio_buffer = Vec::new();
         let mut terminal_status = VoiceSessionStatus::Failed;
+        let mut close_reason = None;
+        let keepalive_interval = Duration::from_secs(60);
+        let mut keepalive = interval_at(Instant::now() + keepalive_interval, keepalive_interval);
+        keepalive.set_missed_tick_behavior(MissedTickBehavior::Delay);
 
         loop {
             let msg = tokio::select! {
@@ -53,23 +62,81 @@ pub async fn twilio_media_websocket(
                     msg
                 }
                 event = async {
-                    match assembly_socket.as_mut() {
+                    match stt.as_mut() {
                         Some(socket) => assembly_ai::receive_event(socket).await,
-                        None => std::future::pending().await,
+                        None => pending().await,
                     }
                 } => {
                     match event {
-                        Ok(event) if event["type"].as_str() != Some("Termination") => {}
+                        Ok(event) if event["type"].as_str() != Some("Termination") => {
+                            if let (Some(transcript), Some(socket), Some((_, stream_sid))) = (
+                                assembly_ai::final_transcript(&event), tts.as_mut(), active_stream.as_ref(),
+                            ) {
+                                if playback.has_reply()
+                                    && let Err(error) = send_twilio(&mut session, json!({"event": "clear", "streamSid": stream_sid})).await
+                                {
+                                    eprintln!("Failed to clear Twilio playback: {error}");
+                                    break;
+                                }
+                                // shortcut: echo the final transcript until VoxCore supplies the reply.
+                                if let Err(error) = playback.synthesize(socket, transcript).await {
+                                    eprintln!("AssemblyAI TTS request failed: {error}");
+                                    break;
+                                }
+                            }
+                        }
                         Ok(_) => {
-                            eprintln!("AssemblyAI terminated before the call ended");
-                            let _ = session.close(None).await;
+                            eprintln!("AssemblyAI STT terminated before the call ended");
                             break;
                         }
                         Err(error) => {
-                            eprintln!("AssemblyAI receive failed: {error}");
-                            let _ = session.close(None).await;
+                            eprintln!("AssemblyAI STT receive failed: {error}");
                             break;
                         }
+                    }
+                    continue;
+                }
+                event = async {
+                    match tts.as_mut() {
+                        Some(socket) => assembly_ai::receive_event(socket).await,
+                        None => pending().await,
+                    }
+                } => {
+                    match event {
+                        Ok(event) if event["type"].as_str() != Some("Termination") => {
+                            if let Some((_, stream_sid)) = &active_stream {
+                                match playback.media_message(&event, stream_sid) {
+                                    Ok(Some(message)) => {
+                                        if let Err(error) = send_twilio(&mut session, message).await {
+                                            eprintln!("Failed to send Twilio audio: {error}");
+                                            break;
+                                        }
+                                    }
+                                    Ok(None) => {}
+                                    Err(error) => {
+                                        eprintln!("Invalid AssemblyAI TTS audio: {error}");
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        Ok(_) => {
+                            eprintln!("AssemblyAI TTS terminated before the call ended");
+                            break;
+                        }
+                        Err(error) => {
+                            eprintln!("AssemblyAI TTS receive failed: {error}");
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                _ = keepalive.tick(), if tts.is_some() => {
+                    if let Some(socket) = tts.as_mut()
+                        && let Err(error) = assembly_ai::send_event(socket, json!({"type": "KeepAlive"})).await
+                    {
+                        eprintln!("AssemblyAI TTS keepalive failed: {error}");
+                        break;
                     }
                     continue;
                 }
@@ -83,45 +150,44 @@ pub async fn twilio_media_websocket(
 
                     match message["event"].as_str() {
                         Some("connected") => {
-                            if !events_handlers::connected_handler(&message, session.clone()).await
-                            {
+                            if !events_handlers::connected_handler(&message) {
                                 break;
                             }
                         }
                         Some("start") => {
-                            if !events_handlers::start_handler(
-                                &message,
-                                session.clone(),
-                                db.clone(),
-                                &mut active_stream,
-                            )
-                            .await
+                            if !events_handlers::start_handler(&message, &db, &mut active_stream)
+                                .await
                             {
                                 break;
                             }
 
-                            match assembly_ai::connect(&assembly_ai_api_key).await {
-                                Ok(socket) => {
-                                    assembly_socket = Some(socket);
-                                    println!("AssemblyAI is ready for this call");
-                                }
-                                Err(error) => {
-                                    eprintln!("AssemblyAI connection failed: {error}");
-                                    let _ = session.close(None).await;
-                                    break;
-                                }
+                            let (stt_connection, tts_connection) = tokio::join!(
+                                assembly_ai::connect_stt(&assembly_ai_api_key),
+                                assembly_ai::connect_tts(&assembly_ai_api_key),
+                            );
+                            let connected = stt_connection.is_ok() && tts_connection.is_ok();
+                            stt = stt_connection
+                                .map_err(|error| {
+                                    eprintln!("AssemblyAI STT connection failed: {error}")
+                                })
+                                .ok();
+                            tts = tts_connection
+                                .map_err(|error| {
+                                    eprintln!("AssemblyAI TTS connection failed: {error}")
+                                })
+                                .ok();
+                            if !connected {
+                                break;
                             }
                         }
                         Some("media") => {
-                            let Some(socket) = assembly_socket.as_mut() else {
-                                let _ = session.close(None).await;
+                            let Some(socket) = stt.as_mut() else {
                                 break;
                             };
 
                             if !events_handlers::media_handler(
                                 &message,
-                                session.clone(),
-                                &mut active_stream,
+                                &active_stream,
                                 socket,
                                 &mut audio_buffer,
                             )
@@ -132,7 +198,6 @@ pub async fn twilio_media_websocket(
                         }
                         Some("stop") => {
                             terminal_status = VoiceSessionStatus::Ended;
-                            let _ = session.close(None).await;
                             break;
                         }
                         _ => {}
@@ -140,7 +205,6 @@ pub async fn twilio_media_websocket(
                 }
                 Ok(AggregatedMessage::Ping(bytes)) => {
                     if session.pong(&bytes).await.is_err() {
-                        let _ = session.close(None).await;
                         break;
                     }
                 }
@@ -151,23 +215,33 @@ pub async fn twilio_media_websocket(
                     {
                         terminal_status = VoiceSessionStatus::Ended;
                     }
-                    let _ = session.close(reason).await;
+                    close_reason = reason;
                     break;
                 }
-                Err(_) => {
-                    let _ = session.close(None).await;
-                    break;
-                }
+                Err(_) => break,
                 _ => {}
             }
         }
 
-        if let Some(socket) = assembly_socket.as_mut()
-            && let Err(error) = assembly_ai::finish(socket, &mut audio_buffer).await
-        {
-            eprintln!("Failed to finish AssemblyAI session: {error}");
-            terminal_status = VoiceSessionStatus::Failed;
-        }
+        let _ = timeout(Duration::from_secs(5), session.close(close_reason)).await;
+        tokio::join!(
+            async {
+                if let Some(socket) = stt.as_mut()
+                    && let Err(error) = assembly_ai::finish_stt(socket, &mut audio_buffer).await
+                {
+                    eprintln!("Failed to finish AssemblyAI STT session: {error}");
+                    terminal_status = VoiceSessionStatus::Failed;
+                }
+            },
+            async {
+                if let Some(socket) = tts.as_mut() {
+                    let _ = playback.cancel(socket).await;
+                    if let Err(error) = assembly_ai::terminate(socket).await {
+                        eprintln!("Failed to finish AssemblyAI TTS session: {error}");
+                    }
+                }
+            },
+        );
 
         if let Some((session_id, _)) = active_stream
             && let Err(error) = update_session_status(&db, session_id, terminal_status).await
@@ -177,4 +251,9 @@ pub async fn twilio_media_websocket(
     });
 
     Ok(res)
+}
+
+async fn send_twilio(session: &mut Session, message: Value) -> Result<(), AssemblyError> {
+    timeout(Duration::from_secs(5), session.text(message.to_string())).await??;
+    Ok(())
 }
