@@ -45,10 +45,13 @@ pub async fn twilio_media_websocket(
     let db = data.db.clone();
     let assembly_ai_api_key = data.assembly_ai_api_key.clone();
 
+    let jev = data.jev.clone();
     rt::spawn(async move {
         let mut active_stream: Option<(uuid::Uuid, String)> = None;
         let mut pipeline = crate::audio::pipeline::VoicePipeline::default();
         let mut stt = None;
+        let mut cues = crate::audio::jev::Cues::default();
+        let mut cue_playing = false;
         let mut tts = None;
         let mut playback = Playback::default();
         let mut audio_buffer = Vec::new();
@@ -73,8 +76,22 @@ pub async fn twilio_media_websocket(
                     match event {
                         Ok(event) if event["type"].as_str() != Some("Termination") => {
                             if let Some(turn) = assembly_ai::transcript(&event)
-                                && pipeline.on_transcript(turn, &core_voice)
+                                && !pipeline.is_stale(turn.order)
                             {
+                                let (text, finalized) = (turn.text, turn.finalized);
+                                let interrupt = pipeline.on_transcript(turn, &core_voice);
+                                if interrupt {
+                                    cues.reset();
+                                    cue_playing = false;
+                                }
+                                let resumed = if finalized {
+                                    cues.final_turn(text, jev.as_ref());
+                                    false
+                                } else {
+                                    cues.partial(text)
+                                };
+                                if !interrupt && !(resumed && cue_playing) { continue; }
+                                cue_playing = false;
                                 if let Some(socket) = tts.as_mut()
                                     && let Err(error) = playback.cancel(socket).await
                                 {
@@ -135,7 +152,19 @@ pub async fn twilio_media_websocket(
                     }
                     continue;
                 }
-                reply = pipeline.next_reply(playback.next_id()) => {
+                phrase = cues.next() => {
+                    if let Some(phrase) = phrase
+                        && !playback.is_synthesizing()
+                        && let Some(socket) = tts.as_mut()
+                    {
+                        if playback.synthesize(socket, phrase).await.is_err() { break; }
+                        cue_playing = true;
+                    }
+                    continue;
+                }
+                reply = pipeline.next_reply(playback.next_id()), if !(cue_playing && playback.is_synthesizing()) => {
+                    cues.reset();
+                    cue_playing = false;
                     let Some(socket) = tts.as_mut() else { break; };
                     if playback.synthesize(socket, &reply).await.is_err() { break; }
                     continue;

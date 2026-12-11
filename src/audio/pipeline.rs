@@ -92,12 +92,14 @@ pub struct VoicePipeline {
 
 impl VoicePipeline {
     /// Accept one STT update and signal when the transport should stop playback.
-    pub fn on_transcript(&mut self, turn: Transcript<'_>, core: &CoreVoice) -> bool {
-        if turn
-            .order
+    pub(crate) fn is_stale(&self, order: Option<u64>) -> bool {
+        order
             .zip(self.last_final)
             .is_some_and(|(new, last)| new <= last)
-        {
+    }
+
+    pub fn on_transcript(&mut self, turn: Transcript<'_>, core: &CoreVoice) -> bool {
+        if self.is_stale(turn.order) {
             return false;
         }
         let interrupt = !self.speaking;

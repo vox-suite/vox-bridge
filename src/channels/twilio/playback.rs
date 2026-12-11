@@ -16,6 +16,10 @@ impl Playback {
         self.next_flush_id
     }
 
+    pub fn is_synthesizing(&self) -> bool {
+        self.active_flush_id.is_some()
+    }
+
     pub fn has_reply(&self) -> bool {
         self.next_flush_id != 0
     }
