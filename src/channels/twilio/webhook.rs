@@ -41,15 +41,6 @@ pub async fn post_twilio_voice(
         return HttpResponse::BadRequest().body("AccountSid and CallSid must each appear once");
     }
 
-    let new_session_id = uuid::Uuid::now_v7();
-    let session_id =
-        match get_or_create_twilio_session(&data.db, account_sid, call_sid, new_session_id).await {
-            Ok(session_id) => session_id,
-            Err(_err) => {
-                return HttpResponse::InternalServerError().body("Could not start the call");
-            }
-        };
-
     // Resolve the signed webhook's caller before handing the media stream to any replica.
     let mut origins = form.iter().filter(|(key, _)| key == "From");
     let profile = match (origins.next(), origins.next()) {
@@ -60,13 +51,26 @@ pub async fn post_twilio_voice(
                     .iter()
                     .any(|(k, v)| k == "StirVerstat" && v.contains("Failed")) =>
         {
-            data.core_voice.identity(number).await.unwrap_or_else(|_| {
-                eprintln!("Caller identity lookup unavailable");
-                Default::default()
-            })
+            match data.core_voice.identity(number).await {
+                Ok(Some(profile)) => profile,
+                Ok(None) => return HttpResponse::Forbidden().finish(),
+                Err(_) => {
+                    eprintln!("Caller identity lookup unavailable");
+                    return HttpResponse::ServiceUnavailable().finish();
+                }
+            }
         }
-        _ => Default::default(),
+        _ => return HttpResponse::Forbidden().finish(),
     };
+    let new_session_id = uuid::Uuid::now_v7();
+    let session_id =
+        match get_or_create_twilio_session(&data.db, account_sid, call_sid, new_session_id).await {
+            Ok(session_id) => session_id,
+            Err(_err) => {
+                return HttpResponse::InternalServerError().body("Could not start the call");
+            }
+        };
+
     let identity =
         URL_SAFE_NO_PAD.encode(serde_json::to_vec(&profile).expect("serializable voice identity"));
     let body = format!(

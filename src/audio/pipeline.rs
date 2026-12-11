@@ -67,20 +67,20 @@ impl CoreVoice {
     pub async fn identity(
         &self,
         number: &str,
-    ) -> Result<AgentIdentity, Box<dyn std::error::Error + Send + Sync>> {
+    ) -> Result<Option<AgentIdentity>, Box<dyn std::error::Error + Send + Sync>> {
         let endpoint = reqwest::Url::parse(&self.endpoint)?.join("identity")?;
-        let identity = self
+        let response = self
             .client
             .post(endpoint)
             .json(&serde_json::json!({"number": number}))
             .bearer_auth(&self.token)
             .timeout(Duration::from_secs(1))
             .send()
-            .await?
-            .error_for_status()?
-            .json()
             .await?;
-        Ok(identity)
+        if response.status() == reqwest::StatusCode::FORBIDDEN {
+            return Ok(None);
+        }
+        Ok(Some(response.error_for_status()?.json().await?))
     }
 
     pub fn from_env() -> Self {
