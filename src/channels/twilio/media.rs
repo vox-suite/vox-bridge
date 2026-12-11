@@ -199,13 +199,7 @@ pub async fn twilio_media_websocket(
                             }
                             if let Some(socket) = tts.as_mut()
                                 && let Err(error) = playback
-                                    .synthesize(
-                                        socket,
-                                        &format!(
-                                            "Hi, it's {}. What's on your mind?",
-                                            pipeline.identity.name
-                                        ),
-                                    )
+                                    .synthesize(socket, "Hey. What's on your mind?")
                                     .await
                             {
                                 eprintln!("AssemblyAI greeting failed: {error}");
