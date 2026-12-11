@@ -89,7 +89,7 @@ pub async fn twilio_media_websocket(
                                 let (text, finalized) = (turn.text, turn.finalized);
                                 let competing_audio = playback.has_reply()
                                     || pipeline.has_pending_reply() || ready_reply.is_some();
-                                if competing_audio && is_acknowledgment(text) {
+                                if competing_audio && !confirms_interruption(text, finalized) {
                                     if finalized {
                                         pipeline.ignore_final(turn.order);
                                         speech_started = None;
@@ -413,12 +413,12 @@ async fn send_twilio(session: &mut Session, message: Value) -> Result<(), Assemb
     Ok(())
 }
 
-/// A brief acknowledgment while Adam is speaking should usually leave the floor with Adam.
-fn is_acknowledgment(text: &str) -> bool {
+/// Wait for a stable partial before cutting off speech; single-word corrections can arrive as finals.
+fn confirms_interruption(text: &str, finalized: bool) -> bool {
     let phrase = text
         .trim_matches(|c: char| !c.is_alphabetic())
         .to_ascii_lowercase();
-    matches!(
+    let acknowledgment = matches!(
         phrase.as_str(),
         "yeah"
             | "yes"
@@ -435,19 +435,24 @@ fn is_acknowledgment(text: &str) -> bool {
             | "uh"
             | "acha"
             | "achha"
-    )
+    );
+    !acknowledgment
+        && (finalized
+            || phrase.split_whitespace().nth(1).is_some()
+            || matches!(phrase.as_str(), "stop" | "wait" | "no"))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::is_acknowledgment;
+    use super::confirms_interruption;
 
     #[test]
     fn acknowledgments_are_distinct_from_real_interruptions() {
-        assert!(is_acknowledgment("Yeah."));
-        assert!(is_acknowledgment("Mm-hmm."));
-        assert!(!is_acknowledgment("Yeah, wait."));
-        assert!(!is_acknowledgment("Stop."));
-        assert!(!is_acknowledgment("No."));
+        assert!(!confirms_interruption("Yeah.", true));
+        assert!(!confirms_interruption("Ye", false));
+        assert!(!confirms_interruption("Mm-hmm.", true));
+        assert!(confirms_interruption("Yeah, wait.", false));
+        assert!(confirms_interruption("Stop.", false));
+        assert!(confirms_interruption("No.", false));
     }
 }
