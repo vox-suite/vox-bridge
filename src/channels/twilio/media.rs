@@ -501,7 +501,9 @@ fn voice_websocket(
                 Ok(AggregatedMessage::Close(reason)) => {
                     if reason
                         .as_ref()
-                        .is_some_and(|reason| reason.code == actix_ws::CloseCode::Normal)
+                        .map_or(desktop && active_stream.is_some(), |reason| {
+                            reason.code == actix_ws::CloseCode::Normal
+                        })
                     {
                         terminal_status = VoiceSessionStatus::Ended;
                     }
