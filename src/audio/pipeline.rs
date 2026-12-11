@@ -39,7 +39,31 @@ struct Reply {
     reply: String,
 }
 
+#[derive(Deserialize)]
+pub struct DesktopSession {
+    pub session_id: uuid::Uuid,
+    pub identity: AgentIdentity,
+}
+
 impl CoreVoice {
+    pub async fn redeem_desktop(
+        &self,
+        ticket: uuid::Uuid,
+    ) -> Result<DesktopSession, Box<dyn std::error::Error + Send + Sync>> {
+        let endpoint = reqwest::Url::parse(&self.endpoint)?.join("desktop")?;
+        Ok(self
+            .client
+            .post(endpoint)
+            .bearer_auth(&self.token)
+            .json(&serde_json::json!({"ticket": ticket}))
+            .timeout(Duration::from_secs(3))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?)
+    }
+
     pub async fn identity(
         &self,
         number: &str,
@@ -108,7 +132,7 @@ impl VoicePipeline {
         }
         self.speaking = !turn.finalized;
         if turn.finalized {
-            self.last_final = turn.order;
+            self.last_final = turn.order.or(self.last_final);
             self.start(core.clone(), turn.text);
         }
         interrupt
@@ -126,6 +150,12 @@ impl VoicePipeline {
         if let Some((current, _)) = self.playing.as_mut() {
             *current = id;
         }
+    }
+
+    pub fn start_text(&mut self, text: &str, core: &CoreVoice) {
+        self.interrupt();
+        self.speaking = false;
+        self.start(core.clone(), text);
     }
 
     fn interrupt(&mut self) {

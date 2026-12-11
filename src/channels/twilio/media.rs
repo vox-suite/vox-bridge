@@ -1,4 +1,7 @@
-use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use base64::{
+    Engine,
+    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+};
 use std::{future::pending, time::Duration};
 
 use actix_web::{Error, HttpRequest, HttpResponse, rt, web};
@@ -22,6 +25,9 @@ pub async fn twilio_media_websocket(
     stream: web::Payload,
     data: web::Data<AppState>,
 ) -> Result<HttpResponse, Error> {
+    if req.query_string() == "transport=desktop" {
+        return voice_websocket(req, stream, data, true);
+    }
     let Some(signature) = req
         .headers()
         .get("X-Twilio-Signature")
@@ -36,10 +42,28 @@ pub async fn twilio_media_websocket(
         return Ok(HttpResponse::Forbidden().finish());
     }
 
+    voice_websocket(req, stream, data, false)
+}
+
+#[actix_web::get("/bridge/desktop/voice")]
+pub async fn desktop_voice_websocket(
+    req: HttpRequest,
+    stream: web::Payload,
+    data: web::Data<AppState>,
+) -> Result<HttpResponse, Error> {
+    voice_websocket(req, stream, data, true)
+}
+
+fn voice_websocket(
+    req: HttpRequest,
+    stream: web::Payload,
+    data: web::Data<AppState>,
+    desktop: bool,
+) -> Result<HttpResponse, Error> {
     let (res, mut session, stream) = actix_ws::handle(&req, stream)?;
     let mut stream = stream
         .aggregate_continuations()
-        .max_continuation_size(2_usize.pow(20));
+        .max_continuation_size(if desktop { 8192 } else { 2_usize.pow(20) });
 
     let core_voice = data.core_voice.clone();
     let db = data.db.clone();
@@ -54,6 +78,7 @@ pub async fn twilio_media_websocket(
         let mut cue_playing = false;
         let mut cue_audio_logged = false;
         let mut ready_reply = None;
+        let mut desktop_audio_generation = None;
         let mut speech_started = None::<Instant>;
         let mut turn_finalized = None::<Instant>;
         let mut first_answer_audio = false;
@@ -66,12 +91,15 @@ pub async fn twilio_media_websocket(
         let mut terminal_status = VoiceSessionStatus::Failed;
         let mut close_reason = None;
         let keepalive_interval = Duration::from_secs(60);
+        let start_deadline = tokio::time::sleep(Duration::from_secs(5));
+        tokio::pin!(start_deadline);
         let mut keepalive = interval_at(Instant::now() + keepalive_interval, keepalive_interval);
         keepalive.set_missed_tick_behavior(MissedTickBehavior::Delay);
 
         loop {
             let msg = tokio::select! {
                 biased;
+                _ = &mut start_deadline, if active_stream.is_none() => break,
                 event = async {
                     match stt.as_mut() {
                         Some(socket) => assembly_ai::receive_event(socket).await,
@@ -120,7 +148,7 @@ pub async fn twilio_media_websocket(
                                 if let Some((session_id, stream_sid)) = &active_stream
                                     && playback.has_reply()
                                 {
-                                    if let Err(error) = send_twilio(&mut session, json!({"event":"clear","streamSid":stream_sid})).await {
+                                    if let Err(error) = send_output(&mut session, desktop, json!({"event":"clear","streamSid":stream_sid})).await {
                                         eprintln!("Failed to clear playback: {error}");
                                         break;
                                     }
@@ -181,8 +209,14 @@ pub async fn twilio_media_websocket(
                                         let audio = message["event"] == "media";
                                         let first_cue_audio = cue_playing && audio && !cue_audio_logged;
                                         let finished = message["event"] == "mark";
-                                        if let Err(error) = send_twilio(&mut session, message).await {
-                                            eprintln!("Failed to send Twilio audio: {error}");
+                                        if desktop && audio && desktop_audio_generation != event["flush_id"].as_u64() {
+                                            desktop_audio_generation = event["flush_id"].as_u64();
+                                            if send_json(&mut session, json!({"type":"audio_start","generation":desktop_audio_generation})).await.is_err() {
+                                                break;
+                                            }
+                                        }
+                                        if let Err(error) = send_output(&mut session, desktop, message).await {
+                                            eprintln!("Failed to send voice audio: {error}");
                                             break;
                                         }
                                         if audio && first_answer_audio {
@@ -260,25 +294,68 @@ pub async fn twilio_media_websocket(
                         continue;
                     };
 
-                    match message["event"].as_str() {
+                    let event = if desktop {
+                        match message["type"].as_str() {
+                            Some("start") => Some("start"),
+                            Some("playback_finished") => Some("mark"),
+                            Some("text") => Some("desktop_text"),
+                            _ => None,
+                        }
+                    } else {
+                        message["event"].as_str()
+                    };
+                    match event {
                         Some("connected") => {
                             if !events_handlers::connected_handler(&message) {
                                 break;
                             }
                         }
                         Some("start") => {
-                            if !events_handlers::start_handler(&message, &db, &mut active_stream)
+                            if desktop {
+                                if active_stream.is_some() {
+                                    break;
+                                }
+                                let Some(ticket) = message["ticket"]
+                                    .as_str()
+                                    .and_then(|value| value.parse().ok())
+                                else {
+                                    break;
+                                };
+                                let desktop_session = match core_voice.redeem_desktop(ticket).await
+                                {
+                                    Ok(value) => value,
+                                    Err(_) => {
+                                        let _ = send_json(
+                                            &mut session,
+                                            json!({"type":"error","code":"invalid_voice_session"}),
+                                        )
+                                        .await;
+                                        break;
+                                    }
+                                };
+                                active_stream = Some((
+                                    desktop_session.session_id,
+                                    desktop_session.session_id.to_string(),
+                                ));
+                                pipeline.identity = desktop_session.identity;
+                            } else {
+                                if !events_handlers::start_handler(
+                                    &message,
+                                    &db,
+                                    &mut active_stream,
+                                )
                                 .await
-                            {
-                                break;
+                                {
+                                    break;
+                                }
+                                pipeline.identity =
+                                    message["start"]["customParameters"]["identity"]
+                                        .as_str()
+                                        .filter(|value| value.len() <= 500)
+                                        .and_then(|value| URL_SAFE_NO_PAD.decode(value).ok())
+                                        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+                                        .unwrap_or_default();
                             }
-
-                            pipeline.identity = message["start"]["customParameters"]["identity"]
-                                .as_str()
-                                .filter(|value| value.len() <= 500)
-                                .and_then(|value| URL_SAFE_NO_PAD.decode(value).ok())
-                                .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-                                .unwrap_or_default();
                             let (stt_connection, tts_connection) = tokio::join!(
                                 assembly_ai::connect_stt(&assembly_ai_api_key),
                                 assembly_ai::connect_tts(
@@ -304,6 +381,11 @@ pub async fn twilio_media_websocket(
                                 })
                                 .ok();
                             if !connected {
+                                break;
+                            }
+                            if desktop
+                                && send_json(&mut session, json!({"type":"connected","input_mode":"stream","audio_format":"mulaw","sample_rate":8000})).await.is_err()
+                            {
                                 break;
                             }
                             if let Some(socket) = tts.as_mut()
@@ -332,10 +414,12 @@ pub async fn twilio_media_websocket(
                             }
                         }
                         Some("mark") => {
-                            if let Some(id) = message["mark"]["name"]
-                                .as_str()
-                                .and_then(|s| s.parse().ok())
-                            {
+                            let name = if desktop {
+                                &message["name"]
+                            } else {
+                                &message["mark"]["name"]
+                            };
+                            if let Some(id) = name.as_str().and_then(|s| s.parse().ok()) {
                                 if answer_playback_id == Some(id) {
                                     answer_playback_id = None;
                                     if let (Some((session_id, _)), Some(start)) =
@@ -351,11 +435,62 @@ pub async fn twilio_media_websocket(
                                 pipeline.played(id);
                             }
                         }
+                        Some("desktop_text") => {
+                            let Some((session_id, stream_sid)) = &active_stream else {
+                                break;
+                            };
+                            let Some(text) = message["text"]
+                                .as_str()
+                                .map(str::trim)
+                                .filter(|text| !text.is_empty() && text.len() <= 4096)
+                            else {
+                                continue;
+                            };
+                            pipeline.start_text(text, &core_voice);
+                            ready_reply = None;
+                            first_answer_audio = false;
+                            answer_playback_id = None;
+                            cue_playing = false;
+                            turn_number += 1;
+                            turn_finalized = Some(Instant::now());
+                            speech_started = None;
+                            cues.reset();
+                            cues.final_turn(text, jev.as_ref());
+                            if playback.has_reply()
+                                && send_output(
+                                    &mut session,
+                                    true,
+                                    json!({"event":"clear","streamSid":stream_sid}),
+                                )
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                            if let Some(socket) = tts.as_mut()
+                                && playback.cancel(socket).await.is_err()
+                            {
+                                eprintln!("Failed to cancel Desktop playback: {session_id}");
+                                break;
+                            }
+                        }
                         Some("stop") => {
                             terminal_status = VoiceSessionStatus::Ended;
                             break;
                         }
                         _ => {}
+                    }
+                }
+                Ok(AggregatedMessage::Binary(bytes)) if desktop => {
+                    let Some(socket) = stt.as_mut() else {
+                        break;
+                    };
+                    if bytes.len() > 800
+                        || assembly_ai::send_audio(socket, &mut audio_buffer, &bytes)
+                            .await
+                            .is_err()
+                    {
+                        break;
                     }
                 }
                 Ok(AggregatedMessage::Ping(bytes)) => {
@@ -378,6 +513,13 @@ pub async fn twilio_media_websocket(
             }
         }
 
+        if desktop && terminal_status == VoiceSessionStatus::Failed {
+            let _ = send_json(
+                &mut session,
+                json!({"type":"error","code":"voice_stream_failed"}),
+            )
+            .await;
+        }
         let _ = timeout(Duration::from_secs(5), session.close(close_reason)).await;
         tokio::join!(
             async {
@@ -408,7 +550,36 @@ pub async fn twilio_media_websocket(
     Ok(res)
 }
 
-async fn send_twilio(session: &mut Session, message: Value) -> Result<(), AssemblyError> {
+async fn send_output(
+    session: &mut Session,
+    desktop: bool,
+    message: Value,
+) -> Result<(), AssemblyError> {
+    if !desktop {
+        return send_json(session, message).await;
+    }
+    match message["event"].as_str() {
+        Some("media") => {
+            let payload = message["media"]["payload"].as_str().unwrap_or_default();
+            let audio = STANDARD.decode(payload)?;
+            for chunk in audio.chunks(4096) {
+                timeout(Duration::from_secs(5), session.binary(chunk.to_vec())).await??;
+            }
+            Ok(())
+        }
+        Some("mark") => {
+            send_json(
+                session,
+                json!({"type":"mark","name":message["mark"]["name"]}),
+            )
+            .await
+        }
+        Some("clear") => send_json(session, json!({"type":"clear"})).await,
+        _ => Ok(()),
+    }
+}
+
+async fn send_json(session: &mut Session, message: Value) -> Result<(), AssemblyError> {
     timeout(Duration::from_secs(5), session.text(message.to_string())).await??;
     Ok(())
 }
