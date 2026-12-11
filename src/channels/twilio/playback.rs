@@ -12,6 +12,10 @@ pub struct Playback {
 }
 
 impl Playback {
+    pub fn next_id(&self) -> u64 {
+        self.next_flush_id
+    }
+
     pub fn has_reply(&self) -> bool {
         self.next_flush_id != 0
     }
@@ -77,7 +81,9 @@ impl Playback {
             }
             Some("FlushDone") => {
                 self.active_flush_id = None;
-                Ok(None)
+                Ok(Some(
+                    json!({"event":"mark","streamSid":stream_sid,"mark":{"name":flush_id.to_string()}}),
+                ))
             }
             _ => Ok(None),
         }

@@ -15,6 +15,7 @@ hmac = "0.13"
 native-tls = "0.2"
 postgres-native-tls = "0.5"
 serde = "1.0.229"
+reqwest = { version = "0.13.4", default-features = false, features = ["json", "native-tls"] }
 serde_json = "1.0.154"
 sha1 = "0.11"
 sqlx = { version = "0.9.0", features = ["runtime-tokio", "postgres", "tls-rustls-ring-webpki"] }

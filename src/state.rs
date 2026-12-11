@@ -7,6 +7,7 @@ pub struct AppState {
     pub twilio_auth_token: String,
     pub twilio_voice_webhook_url: String,
     pub assembly_ai_api_key: String,
+    pub core_voice: crate::audio::pipeline::CoreVoice,
     pub db: PgPool,
 }
 
@@ -27,6 +28,7 @@ pub fn init_actix_app_state(db: PgPool) -> AppState {
         twilio_auth_token,
         twilio_voice_webhook_url,
         assembly_ai_api_key,
+        core_voice: crate::audio::pipeline::CoreVoice::from_env(),
         db,
     }
 }

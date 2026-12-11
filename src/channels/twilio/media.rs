@@ -1,3 +1,4 @@
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use std::{future::pending, time::Duration};
 
 use actix_web::{Error, HttpRequest, HttpResponse, rt, web};
@@ -40,11 +41,13 @@ pub async fn twilio_media_websocket(
         .aggregate_continuations()
         .max_continuation_size(2_usize.pow(20));
 
+    let core_voice = data.core_voice.clone();
     let db = data.db.clone();
     let assembly_ai_api_key = data.assembly_ai_api_key.clone();
 
     rt::spawn(async move {
         let mut active_stream: Option<(uuid::Uuid, String)> = None;
+        let mut pipeline = crate::audio::pipeline::VoicePipeline::default();
         let mut stt = None;
         let mut tts = None;
         let mut playback = Playback::default();
@@ -69,18 +72,19 @@ pub async fn twilio_media_websocket(
                 } => {
                     match event {
                         Ok(event) if event["type"].as_str() != Some("Termination") => {
-                            if let (Some(transcript), Some(socket), Some((_, stream_sid))) = (
-                                assembly_ai::final_transcript(&event), tts.as_mut(), active_stream.as_ref(),
-                            ) {
-                                if playback.has_reply()
-                                    && let Err(error) = send_twilio(&mut session, json!({"event": "clear", "streamSid": stream_sid})).await
+                            if let Some(turn) = assembly_ai::transcript(&event)
+                                && pipeline.on_transcript(turn, &core_voice)
+                            {
+                                if let Some(socket) = tts.as_mut()
+                                    && let Err(error) = playback.cancel(socket).await
                                 {
-                                    eprintln!("Failed to clear Twilio playback: {error}");
+                                    eprintln!("Failed to cancel speech: {error}");
                                     break;
                                 }
-                                // shortcut: echo the final transcript until VoxCore supplies the reply.
-                                if let Err(error) = playback.synthesize(socket, transcript).await {
-                                    eprintln!("AssemblyAI TTS request failed: {error}");
+                                if playback.has_reply() && let Some((_, stream_sid)) = &active_stream
+                                    && let Err(error) = send_twilio(&mut session, json!({"event":"clear","streamSid":stream_sid})).await
+                                {
+                                    eprintln!("Failed to clear playback: {error}");
                                     break;
                                 }
                             }
@@ -131,6 +135,11 @@ pub async fn twilio_media_websocket(
                     }
                     continue;
                 }
+                reply = pipeline.next_reply(playback.next_id()) => {
+                    let Some(socket) = tts.as_mut() else { break; };
+                    if playback.synthesize(socket, &reply).await.is_err() { break; }
+                    continue;
+                }
                 _ = keepalive.tick(), if tts.is_some() => {
                     if let Some(socket) = tts.as_mut()
                         && let Err(error) = assembly_ai::send_event(socket, json!({"type": "KeepAlive"})).await
@@ -161,9 +170,18 @@ pub async fn twilio_media_websocket(
                                 break;
                             }
 
+                            pipeline.identity = message["start"]["customParameters"]["identity"]
+                                .as_str()
+                                .filter(|value| value.len() <= 500)
+                                .and_then(|value| URL_SAFE_NO_PAD.decode(value).ok())
+                                .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+                                .unwrap_or_default();
                             let (stt_connection, tts_connection) = tokio::join!(
                                 assembly_ai::connect_stt(&assembly_ai_api_key),
-                                assembly_ai::connect_tts(&assembly_ai_api_key),
+                                assembly_ai::connect_tts(
+                                    &assembly_ai_api_key,
+                                    &pipeline.identity.voice
+                                ),
                             );
                             let connected = stt_connection.is_ok() && tts_connection.is_ok();
                             stt = stt_connection
@@ -177,6 +195,20 @@ pub async fn twilio_media_websocket(
                                 })
                                 .ok();
                             if !connected {
+                                break;
+                            }
+                            if let Some(socket) = tts.as_mut()
+                                && let Err(error) = playback
+                                    .synthesize(
+                                        socket,
+                                        &format!(
+                                            "Hi, it's {}. What's on your mind?",
+                                            pipeline.identity.name
+                                        ),
+                                    )
+                                    .await
+                            {
+                                eprintln!("AssemblyAI greeting failed: {error}");
                                 break;
                             }
                         }
@@ -194,6 +226,14 @@ pub async fn twilio_media_websocket(
                             .await
                             {
                                 break;
+                            }
+                        }
+                        Some("mark") => {
+                            if let Some(id) = message["mark"]["name"]
+                                .as_str()
+                                .and_then(|s| s.parse().ok())
+                            {
+                                pipeline.played(id);
                             }
                         }
                         Some("stop") => {

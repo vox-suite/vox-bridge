@@ -1,4 +1,5 @@
 use actix_web::{HttpRequest, HttpResponse, web};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use vox_db::queries::voice_sessions::get_or_create_twilio_session;
 
 use super::signature::validate_twilio_signature;
@@ -49,6 +50,25 @@ pub async fn post_twilio_voice(
             }
         };
 
+    // Resolve the signed webhook's caller before handing the media stream to any replica.
+    let mut origins = form.iter().filter(|(key, _)| key == "From");
+    let profile = match (origins.next(), origins.next()) {
+        (Some((_, number)), None)
+            if number.starts_with('+')
+                && number.len() <= 16
+                && !form
+                    .iter()
+                    .any(|(k, v)| k == "StirVerstat" && v.contains("Failed")) =>
+        {
+            data.core_voice.identity(number).await.unwrap_or_else(|_| {
+                eprintln!("Caller identity lookup unavailable");
+                Default::default()
+            })
+        }
+        _ => Default::default(),
+    };
+    let identity =
+        URL_SAFE_NO_PAD.encode(serde_json::to_vec(&profile).expect("serializable voice identity"));
     let body = format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
         <Response>
@@ -58,11 +78,12 @@ pub async fn post_twilio_voice(
               statusCallback="https://{}/twilio/stream-status"
               statusCallbackMethod="POST">
               <Parameter name="session_id" value="{}" />
-                    </Stream>
+              <Parameter name="identity" value="{}" />
+            </Stream>
           </Connect>
           <Hangup />
         </Response>"#,
-        data.vox_bridge_url, data.vox_bridge_url, session_id
+        data.vox_bridge_url, data.vox_bridge_url, session_id, identity
     );
 
     HttpResponse::Ok()

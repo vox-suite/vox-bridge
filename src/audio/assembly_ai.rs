@@ -18,10 +18,12 @@ pub async fn connect_stt(api_key: &str) -> Result<AssemblySocket, AssemblyError>
     Ok(socket)
 }
 
-pub async fn connect_tts(api_key: &str) -> Result<AssemblySocket, AssemblyError> {
-    let url = "wss://tts.us.assemblyai.com/v1/ws\
-        ?voice_id=aai-kyla&language=english&sample_rate=8000&encoding=pcm_mulaw&word_boundaries=false";
-    let (socket, begin) = connect(url, api_key).await?;
+pub async fn connect_tts(api_key: &str, voice: &str) -> Result<AssemblySocket, AssemblyError> {
+    let mut url = reqwest::Url::parse(
+        "wss://tts.us.assemblyai.com/v1/ws?language=english&sample_rate=8000&encoding=pcm_mulaw&word_boundaries=false",
+    )?;
+    url.query_pairs_mut().append_pair("voice_id", voice);
+    let (socket, begin) = connect(url.as_str(), api_key).await?;
     let config = &begin["configuration"];
     if config["sample_rate"].as_u64() != Some(8000)
         || config["encoding"].as_str() != Some("pcm_mulaw")
@@ -57,12 +59,16 @@ async fn connect(url: &str, api_key: &str) -> Result<(AssemblySocket, Value), As
     .await?
 }
 
-pub fn final_transcript(event: &Value) -> Option<&str> {
-    if event["type"].as_str() != Some("Turn") || event["end_of_turn"].as_bool() != Some(true) {
+pub fn transcript(event: &Value) -> Option<super::pipeline::Transcript<'_>> {
+    if event["type"] != "Turn" {
         return None;
     }
-    let transcript = event["transcript"].as_str()?.trim();
-    (!transcript.is_empty()).then_some(transcript)
+    let text = event["transcript"].as_str()?.trim();
+    (!text.is_empty()).then_some(super::pipeline::Transcript {
+        text,
+        order: event["turn_order"].as_u64(),
+        finalized: event["end_of_turn"].as_bool()?,
+    })
 }
 
 pub async fn send_event(socket: &mut AssemblySocket, event: Value) -> Result<(), AssemblyError> {
@@ -79,8 +85,8 @@ pub async fn send_audio(
     buffer: &mut Vec<u8>,
     audio_bytes: &[u8],
 ) -> Result<(), AssemblyError> {
-    // 100 ms of 8 kHz mono mu-law audio, at one byte per sample.
-    const CHUNK_BYTES: usize = 800;
+    // 60 ms of 8 kHz mono mu-law audio, at one byte per sample.
+    const CHUNK_BYTES: usize = 480;
 
     buffer.extend_from_slice(audio_bytes);
 
