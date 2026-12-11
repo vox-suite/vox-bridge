@@ -114,6 +114,20 @@ impl VoicePipeline {
         interrupt
     }
 
+    pub fn has_pending_reply(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    pub fn ignore_final(&mut self, order: Option<u64>) {
+        self.last_final = order.or(self.last_final);
+    }
+
+    pub fn set_playback_id(&mut self, id: u64) {
+        if let Some((current, _)) = self.playing.as_mut() {
+            *current = id;
+        }
+    }
+
     fn interrupt(&mut self) {
         self.pending = None;
         self.playing = None;

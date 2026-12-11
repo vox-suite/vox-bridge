@@ -9,6 +9,7 @@ use crate::audio::assembly_ai::{self, AssemblyError, AssemblySocket};
 pub struct Playback {
     next_flush_id: u64,
     active_flush_id: Option<u64>,
+    sent_audio_id: Option<u64>,
 }
 
 impl Playback {
@@ -21,7 +22,17 @@ impl Playback {
     }
 
     pub fn has_reply(&self) -> bool {
-        self.next_flush_id != 0
+        self.active_flush_id.is_some() || self.sent_audio_id.is_some()
+    }
+
+    pub fn active_audio_sent(&self) -> bool {
+        self.active_flush_id.is_some() && self.active_flush_id == self.sent_audio_id
+    }
+
+    pub fn played(&mut self, id: u64) {
+        if self.sent_audio_id == Some(id) {
+            self.sent_audio_id = None;
+        }
     }
 
     pub async fn synthesize(
@@ -29,7 +40,9 @@ impl Playback {
         socket: &mut AssemblySocket,
         mut text: &str,
     ) -> Result<(), AssemblyError> {
-        self.cancel(socket).await?;
+        if self.is_synthesizing() {
+            self.cancel(socket).await?;
+        }
 
         while !text.is_empty() {
             let end = text
@@ -53,6 +66,7 @@ impl Playback {
             // The provider advances its request ID on both Flush and Cancel.
             self.next_flush_id += 1;
         }
+        self.sent_audio_id = None;
         Ok(())
     }
 
@@ -79,6 +93,7 @@ impl Playback {
                         )
                     })?;
                 STANDARD.decode(payload)?;
+                self.sent_audio_id = Some(flush_id);
                 Ok(Some(json!({
                     "event": "media", "streamSid": stream_sid, "media": {"payload": payload},
                 })))

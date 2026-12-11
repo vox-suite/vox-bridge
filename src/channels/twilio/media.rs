@@ -52,6 +52,14 @@ pub async fn twilio_media_websocket(
         let mut stt = None;
         let mut cues = crate::audio::jev::Cues::default();
         let mut cue_playing = false;
+        let mut cue_audio_logged = false;
+        let mut ready_reply = None;
+        let mut speech_started = None::<Instant>;
+        let mut turn_finalized = None::<Instant>;
+        let mut first_answer_audio = false;
+        let mut answer_playback_id = None;
+        let call_started = Instant::now();
+        let mut turn_number = 0_u64;
         let mut tts = None;
         let mut playback = Playback::default();
         let mut audio_buffer = Vec::new();
@@ -63,10 +71,7 @@ pub async fn twilio_media_websocket(
 
         loop {
             let msg = tokio::select! {
-                msg = stream.next() => {
-                    let Some(msg) = msg else { break };
-                    msg
-                }
+                biased;
                 event = async {
                     match stt.as_mut() {
                         Some(socket) => assembly_ai::receive_event(socket).await,
@@ -75,35 +80,61 @@ pub async fn twilio_media_websocket(
                 } => {
                     match event {
                         Ok(event) if event["type"].as_str() != Some("Termination") => {
+                            if event["type"] == "SpeechStarted" {
+                                speech_started = Some(Instant::now());
+                            }
                             if let Some(turn) = assembly_ai::transcript(&event)
                                 && !pipeline.is_stale(turn.order)
                             {
                                 let (text, finalized) = (turn.text, turn.finalized);
+                                let competing_audio = playback.has_reply()
+                                    || pipeline.has_pending_reply() || ready_reply.is_some();
+                                if competing_audio && is_acknowledgment(text) {
+                                    if finalized {
+                                        pipeline.ignore_final(turn.order);
+                                        speech_started = None;
+                                    }
+                                    continue;
+                                }
                                 let interrupt = pipeline.on_transcript(turn, &core_voice);
                                 if interrupt {
                                     cues.reset();
                                     cue_playing = false;
+                                    ready_reply = None;
+                                    first_answer_audio = false;
+                                    answer_playback_id = None;
                                 }
                                 let resumed = if finalized {
+                                    turn_number += 1;
+                                    turn_finalized = Some(Instant::now());
                                     cues.final_turn(text, jev.as_ref());
                                     false
                                 } else {
                                     cues.partial(text)
                                 };
-                                if !interrupt && !(resumed && cue_playing) { continue; }
+                                if !interrupt && !(resumed && cue_playing) {
+                                    if finalized { speech_started = None; }
+                                    continue;
+                                }
                                 cue_playing = false;
+                                if let Some((session_id, stream_sid)) = &active_stream
+                                    && playback.has_reply()
+                                {
+                                    if let Err(error) = send_twilio(&mut session, json!({"event":"clear","streamSid":stream_sid})).await {
+                                        eprintln!("Failed to clear playback: {error}");
+                                        break;
+                                    }
+                                    if let Some(start) = speech_started {
+                                        eprintln!("voice_timing session={session_id} turn={turn_number} event=barge_in_clear_sent elapsed_ms={}", start.elapsed().as_millis());
+                                    }
+                                }
                                 if let Some(socket) = tts.as_mut()
                                     && let Err(error) = playback.cancel(socket).await
                                 {
                                     eprintln!("Failed to cancel speech: {error}");
                                     break;
                                 }
-                                if playback.has_reply() && let Some((_, stream_sid)) = &active_stream
-                                    && let Err(error) = send_twilio(&mut session, json!({"event":"clear","streamSid":stream_sid})).await
-                                {
-                                    eprintln!("Failed to clear playback: {error}");
-                                    break;
-                                }
+                                if finalized { speech_started = None; }
                             }
                         }
                         Ok(_) => {
@@ -117,6 +148,25 @@ pub async fn twilio_media_websocket(
                     }
                     continue;
                 }
+                reply = pipeline.next_reply(playback.next_id()) => {
+                    cues.reset();
+                    speech_started = None;
+                    if let (Some((session_id, _)), Some(start)) = (&active_stream, turn_finalized) {
+                        eprintln!("voice_timing session={session_id} turn={turn_number} event=core_reply_ready elapsed_ms={}", start.elapsed().as_millis());
+                    }
+                    let Some(socket) = tts.as_mut() else { break; };
+                    if cue_playing && playback.active_audio_sent() {
+                        ready_reply = Some(reply);
+                    } else {
+                        if cue_playing && playback.cancel(socket).await.is_err() { break; }
+                        cue_playing = false;
+                        answer_playback_id = Some(playback.next_id());
+                        pipeline.set_playback_id(playback.next_id());
+                        if playback.synthesize(socket, &reply).await.is_err() { break; }
+                        first_answer_audio = true;
+                    }
+                    continue;
+                }
                 event = async {
                     match tts.as_mut() {
                         Some(socket) => assembly_ai::receive_event(socket).await,
@@ -125,12 +175,37 @@ pub async fn twilio_media_websocket(
                 } => {
                     match event {
                         Ok(event) if event["type"].as_str() != Some("Termination") => {
-                            if let Some((_, stream_sid)) = &active_stream {
+                            if let Some((session_id, stream_sid)) = &active_stream {
                                 match playback.media_message(&event, stream_sid) {
                                     Ok(Some(message)) => {
+                                        let audio = message["event"] == "media";
+                                        let first_cue_audio = cue_playing && audio && !cue_audio_logged;
+                                        let finished = message["event"] == "mark";
                                         if let Err(error) = send_twilio(&mut session, message).await {
                                             eprintln!("Failed to send Twilio audio: {error}");
                                             break;
+                                        }
+                                        if audio && first_answer_audio {
+                                            first_answer_audio = false;
+                                            if let Some(start) = turn_finalized {
+                                                eprintln!("voice_timing session={session_id} turn={turn_number} event=first_answer_audio_sent elapsed_ms={}", start.elapsed().as_millis());
+                                            }
+                                        }
+                                        if first_cue_audio {
+                                            cue_audio_logged = true;
+                                            if let Some(start) = turn_finalized {
+                                                eprintln!("voice_timing session={session_id} turn={turn_number} event=first_cue_audio_sent elapsed_ms={}", start.elapsed().as_millis());
+                                            }
+                                        }
+                                        if finished && cue_playing {
+                                            cue_playing = false;
+                                            if let Some(reply) = ready_reply.take() {
+                                                let Some(socket) = tts.as_mut() else { break; };
+                                                answer_playback_id = Some(playback.next_id());
+                                                pipeline.set_playback_id(playback.next_id());
+                                                if playback.synthesize(socket, &reply).await.is_err() { break; }
+                                                first_answer_audio = true;
+                                            }
                                         }
                                     }
                                     Ok(None) => {}
@@ -155,19 +230,18 @@ pub async fn twilio_media_websocket(
                 phrase = cues.next() => {
                     if let Some(phrase) = phrase
                         && !playback.is_synthesizing()
+                        && !speech_started.is_some_and(|onset| onset.elapsed() < Duration::from_millis(300))
                         && let Some(socket) = tts.as_mut()
                     {
                         if playback.synthesize(socket, phrase).await.is_err() { break; }
                         cue_playing = true;
+                        cue_audio_logged = false;
                     }
                     continue;
                 }
-                reply = pipeline.next_reply(playback.next_id()), if !(cue_playing && playback.is_synthesizing()) => {
-                    cues.reset();
-                    cue_playing = false;
-                    let Some(socket) = tts.as_mut() else { break; };
-                    if playback.synthesize(socket, &reply).await.is_err() { break; }
-                    continue;
+                msg = stream.next() => {
+                    let Some(msg) = msg else { break };
+                    msg
                 }
                 _ = keepalive.tick(), if tts.is_some() => {
                     if let Some(socket) = tts.as_mut()
@@ -213,6 +287,12 @@ pub async fn twilio_media_websocket(
                                 ),
                             );
                             let connected = stt_connection.is_ok() && tts_connection.is_ok();
+                            if connected && let Some((session_id, _)) = &active_stream {
+                                eprintln!(
+                                    "voice_timing session={session_id} event=providers_ready elapsed_ms={}",
+                                    call_started.elapsed().as_millis()
+                                );
+                            }
                             stt = stt_connection
                                 .map_err(|error| {
                                     eprintln!("AssemblyAI STT connection failed: {error}")
@@ -256,6 +336,18 @@ pub async fn twilio_media_websocket(
                                 .as_str()
                                 .and_then(|s| s.parse().ok())
                             {
+                                if answer_playback_id == Some(id) {
+                                    answer_playback_id = None;
+                                    if let (Some((session_id, _)), Some(start)) =
+                                        (&active_stream, turn_finalized)
+                                    {
+                                        eprintln!(
+                                            "voice_timing session={session_id} turn={turn_number} event=answer_playback_mark elapsed_ms={}",
+                                            start.elapsed().as_millis()
+                                        );
+                                    }
+                                }
+                                playback.played(id);
                                 pipeline.played(id);
                             }
                         }
@@ -319,4 +411,43 @@ pub async fn twilio_media_websocket(
 async fn send_twilio(session: &mut Session, message: Value) -> Result<(), AssemblyError> {
     timeout(Duration::from_secs(5), session.text(message.to_string())).await??;
     Ok(())
+}
+
+/// A brief acknowledgment while Adam is speaking should usually leave the floor with Adam.
+fn is_acknowledgment(text: &str) -> bool {
+    let phrase = text
+        .trim_matches(|c: char| !c.is_alphabetic())
+        .to_ascii_lowercase();
+    matches!(
+        phrase.as_str(),
+        "yeah"
+            | "yes"
+            | "yep"
+            | "okay"
+            | "ok"
+            | "right"
+            | "uh-huh"
+            | "uh huh"
+            | "mm-hmm"
+            | "mm hmm"
+            | "hmm"
+            | "um"
+            | "uh"
+            | "acha"
+            | "achha"
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_acknowledgment;
+
+    #[test]
+    fn acknowledgments_are_distinct_from_real_interruptions() {
+        assert!(is_acknowledgment("Yeah."));
+        assert!(is_acknowledgment("Mm-hmm."));
+        assert!(!is_acknowledgment("Yeah, wait."));
+        assert!(!is_acknowledgment("Stop."));
+        assert!(!is_acknowledgment("No."));
+    }
 }

@@ -45,7 +45,7 @@ impl Jev {
             }))
             .send().await?.error_for_status()?.json::<Value>().await?;
         Ok(match result["answers"]["filler"]["choice"].as_str() {
-            Some("think") => Some("Give me a moment to think."),
+            Some("think") => Some("One moment."),
             Some("listen") => Some("I hear you."),
             _ => None,
         })
